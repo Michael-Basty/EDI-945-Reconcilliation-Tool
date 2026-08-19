@@ -547,8 +547,10 @@ function reconcile(transactions,nsRows,qtyField){
           if(line.lot&&itemMatches.some(function(r){return r.inventoryNum;})){
             result.matchLevel='Item (lot not found)';
             result.exception='LOT_NOT_FOUND';
-            var allLots=itemMatches.filter(function(r){return r.inventoryNum;}).map(function(r){return r.inventoryNum;}).join(', ');
-            result.rootCause='Lot '+line.lot+' not found in NetSuite for item '+line.itemId+'. NS has lots: '+allLots;
+            var lotAvail=new Map();
+            itemMatches.forEach(function(r){if(r.inventoryNum)lotAvail.set(r.inventoryNum,(lotAvail.get(r.inventoryNum)||0)+r.available);});
+            var allLots=[...lotAvail.entries()].map(function(e){return e[0]+' "'+fq(e[1])+'"';}).join(', ');
+            result.rootCause='Lot '+line.lot+' not found in NetSuite for item '+line.itemId+'. NS has lots at '+(whLoc||'this location')+': '+allLots;
           } else {
             result.matchLevel='Item (no lot)';
             result.nsAvailable=itemMatches.reduce(function(s,r){return s+r.available;},0);
