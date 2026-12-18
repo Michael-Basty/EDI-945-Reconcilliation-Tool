@@ -93,10 +93,13 @@
 <header>
   <div>
     <h1>945 &#x2194; NetSuite Reconciliation</h1>
-    <p>Identify 945 lines that can&#x27;t process due to inventory mismatches</p>
+    <p>Compare GFS release items with sales-order and transfer-order commitments</p>
   </div>
 </header>
 <div class="main">
+
+  <div class="config-row"><label>Mode: <select id="mode" onchange="changeMode()"><option value="edi" selected>Orderful 945</option><option value="gfs">GFS import errors</option></select></label></div>
+  <div id="gfsHelp" style="display:none;margin:16px 0">Requires the error CSV with Import Data and inventory for <b>3304-GFS</b>. Pints / Tacolates: cases of 8; cakes / tubs / single serves: each. Inventory checks use the remaining unfulfilled quantity from the order search. Retry done flags are not treated as proof of fulfillment.<p style="margin-top:10px"><button type="button" onclick="reviewGFSCommitments()" style="padding:10px 16px;cursor:pointer">Review order commitments</button></p></div><div id="commitmentReview"></div><div id="gfsErrors"></div>
   <div class="upload-grid">
     <div class="upload-card" id="card945" ondragover="handleDrag(event,'card945')" ondragleave="handleDragLeave(event,'card945')" ondrop="handleDrop(event,'945')">
       <label for="file945">
@@ -130,9 +133,10 @@
   <button class="run-btn" id="runBtn" onclick="runReconciliation()">Run Reconciliation</button>
   <div class="summary" id="summary">
     <div class="summary-cards">
-      <div class="card"><div class="num" id="cTotal">0</div><div class="lbl">Total 945 lines</div></div>
-      <div class="card ok"><div class="num" id="cOk">0</div><div class="lbl">&#x2713; Inventory OK</div></div>
-      <div class="card err"><div class="num" id="cNotFound">0</div><div class="lbl">&#x2717; SKU not in NetSuite</div></div>
+      <div class="card"><div class="num" id="cTotal">0</div><div class="lbl">Total shipment lines</div></div>
+      <div class="card ok"><div class="num" id="cOk">0</div><div class="lbl">&#x2713; OK / Already shipped</div></div>
+      <div class="card warn"><div class="num" id="cFulfillmentReview">0</div><div class="lbl">Fulfillment review</div></div>
+      <div class="card err"><div class="num" id="cNotFound">0</div><div class="lbl">&#x2717; SKU missing from export</div></div>
       <div class="card err"><div class="num" id="cLotNotFound">0</div><div class="lbl">&#x2717; Lot not in NetSuite</div></div>
       <div class="card warn"><div class="num" id="cQty">0</div><div class="lbl">&#x26A0; Insufficient qty</div></div>
     </div>
@@ -169,7 +173,7 @@
           <div class="filter-tabs">
             <button class="filter-tab active" onclick="filterTable('all',this)">All</button>
             <button class="filter-tab" onclick="filterTable('exceptions',this)">Exceptions only</button>
-            <button class="filter-tab" onclick="filterTable('SKU_NOT_FOUND',this)">SKU not found</button>
+            <button class="filter-tab" onclick="filterTable('SKU_NOT_FOUND',this)">SKU missing from export</button>
             <button class="filter-tab" onclick="filterTable('LOT_NOT_FOUND',this)">Lot not found</button>
             <button class="filter-tab" onclick="filterTable('QTY_INSUFFICIENT',this)">Qty issues</button>
             <button class="filter-tab" onclick="filterTable('OK',this)">OK</button>
@@ -186,7 +190,7 @@
               <th>945 Location</th>
               <th>Item (945)</th>
               <th>Lot / Serial</th>
-              <th>945 Qty</th>
+              <th>Qty to check</th>
               <th>NS Item</th>
               <th>NS Display Name</th>
               <th>NS Lot</th>
@@ -212,6 +216,7 @@ var raw945=null,rawNS=null,allRows=[];
 // Warehouse sender ID → NetSuite Inventory Adjustment location
 // Add a new line here when onboarding a new warehouse
 var SENDER_LOCATION_MAP={
+  'GFS': '3304-GFS',
   'ENVISIONCOLDATL': '3309-UCS',
   '118857975':       '3317-REALCOLD'
 };
@@ -227,8 +232,7 @@ var SKU_UNITS_MAP={
   'N170333': '20BOX',     // Birthday Crumble, Parker
   'N170364': '48PL',      // Minty Fudge Varigate
   'N511712': '40BKT',     // 4:1 Strawberries, Tree Top
-  'N170259': 'LB',        // added 2026-08-17
-  'N170461': '10BKT'      // SS Van Cheese Sauce
+  'N170259': 'LB'         // added 2026-08-17
 };
 function loadFile(input,type){
   var file=input.files[0];if(!file)return;
@@ -238,7 +242,7 @@ function loadFile(input,type){
   var reader=new FileReader();
   reader.onload=function(e){
     var content=e.target.result;
-    if(type==='945'){raw945={name:file.name,content:content,isZip:false};setStatus('status945','card945','loaded: '+file.name,true);}
+    if(type==='945'){raw945={name:file.name,content:content,isZip:false};latestCommitmentReview=null;document.getElementById('commitmentReview').innerHTML='';document.getElementById('gfsErrors').innerHTML='';allRows=[];document.getElementById('summary').className='summary';setStatus('status945','card945','loaded: '+file.name,true);}
     else{rawNS={name:file.name,content:content};setStatus('statusNS','cardNS','loaded: '+file.name,true);}
   };
   reader.readAsText(file);
@@ -414,9 +418,9 @@ function parseOrderfulJSON(content){
 }
 
 function parseNetSuiteCSV(content){
-  var lines=content.split(/\r?\n/).filter(function(l){return l.trim().length>0;});
-  if(lines.length<2)throw new Error('NetSuite CSV appears empty or has only a header row');
-  function parseRow(row){var result=[],inQuote=false,cur='';for(var i=0;i<row.length;i++){var c=row[i];if(c==='"'){inQuote=!inQuote;}else if(c===','&&!inQuote){result.push(cur.trim());cur='';}else cur+=c;}result.push(cur.trim());return result;}
+  var lines=parseCSV(content);
+  if(lines.length<2)throw new Error('Inventory CSV has no data');
+  function parseRow(row){return row;}
   var headers=parseRow(lines[0]).map(function(h){return h.toLowerCase().replace(/[":]/g,'').trim();});
   var idxDisplayName=headers.findIndex(function(h){return h.indexOf('display name')>=0;});
   if(idxDisplayName<0)idxDisplayName=headers.findIndex(function(h){return h.indexOf('display')>=0;});
@@ -466,6 +470,16 @@ function buildLocationMaps(rows,qtyField){
 
 function reconcile(transactions,nsRows,qtyField){
   var results=[];
+  // Item identity may be shared across locations; inventory balances may not.
+  var globalIdentity=new Map();
+  nsRows.forEach(function(row){
+    var key=String(row.displayName||'').trim().toLowerCase();
+    if(!key)return;
+    if(!globalIdentity.has(key))globalIdentity.set(key,{names:new Set(),locations:new Set()});
+    var identity=globalIdentity.get(key);
+    if(String(row.item||'').trim())identity.names.add(String(row.item).trim());
+    if(row.location)identity.locations.add(row.location);
+  });
   // ── FAIL LOUD: block the run if any 945's sender ID isn't mapped to a NetSuite
   // location. Defaulting would mis-allocate every line in that file, so we stop instead.
   var unknownSenders={};
@@ -495,7 +509,7 @@ function reconcile(transactions,nsRows,qtyField){
     if(!locMapCache[key]){
       var filtered=locCode?nsRows.filter(function(r){return r.location===locCode;}):nsRows;
       // If location code was given but nothing matched, fall back to all rows
-      if(locCode&&filtered.length===0)filtered=nsRows;
+      if(locCode&&filtered.length===0)throw new Error('Inventory export has no rows for '+locCode+'. Add this location to the saved search.');
       locMapCache[key]=buildLocationMaps(filtered,qtyField);
     }
     return locMapCache[key];
@@ -506,18 +520,38 @@ function reconcile(transactions,nsRows,qtyField){
     // sender ID), not the destination store. This scopes the per-lot running balance to
     // one warehouse so it accumulates across every order shipping from it.
     var whLoc=SENDER_LOCATION_MAP[tx.senderID];
-    var maps=getMaps(whLoc);
-    var nsItemMap=maps.nsItemMap,nsLotMap=maps.nsLotMap;
-    var lotBalance=maps.lotBalance,itemBalance=maps.itemBalance;
     for(var l=0;l<tx.lines.length;l++){
       var line=tx.lines[l];
       var itemKey=line.itemId.toLowerCase().trim();
       var result={groupRef:tx.groupRef||'',poNumber:tx.poNumber,locationCode:tx.locationCode||'',senderID:tx.senderID||'',nsWarehouse:whLoc,item945:line.itemId,lot945:line.lot,qty945:line.qty,uom:line.uom,nsItem:'',nsDisplayName:'',nsAvailable:null,nsOnHand:null,nsLocation:'',nsLot:'',shortfall:null,exception:'',rootCause:'',matchLevel:''};
+      result.originalReleaseQty=line.originalReleaseQty==null?line.qty:line.originalReleaseQty;
+      if(line.inventoryCheck==='FULFILLED'||line.inventoryCheck==='REVIEW'){
+        result.nsDisplayName=line.itemId;result.nsItem=line.nsName||line.itemId;result.nsLocation=whLoc;
+        result.exception=line.inventoryCheck==='FULFILLED'?'ALREADY_FULFILLED':'FULFILLMENT_REVIEW';
+        result.qty945=line.inventoryCheck==='FULFILLED'?0:null;
+        result.shortfall=null;result.matchLevel='TO fulfillment check';result.rootCause=line.fulfillmentNote;
+        results.push(result);continue;
+      }
+      var maps=getMaps(whLoc);
+      var nsItemMap=maps.nsItemMap,nsLotMap=maps.nsLotMap;
+      var lotBalance=maps.lotBalance,itemBalance=maps.itemBalance;
       var itemMatches=nsItemMap.get(itemKey)||[];
       if(itemMatches.length===0){
         result.exception='SKU_NOT_FOUND';
+        result.nsDisplayName=line.itemId;result.nsItem=line.itemId;result.nsAvailable=0;result.nsOnHand=0;result.nsLocation=whLoc;result.shortfall=line.qty;result.matchLevel='Missing from export (assumed zero)';
         var vnWarn=line.nonVnWarning?' (WARNING: W12 qualifier is '+line.idQual+', not VN)':'';
-        result.rootCause='"'+line.itemId+'" not found in NetSuite export'+(whLoc?' for location '+whLoc:'')+'.'+vnWarn;
+        result.rootCause='"'+line.itemId+'" not found in NetSuite export'+(whLoc?' for location '+whLoc:'')+'. Assumed zero inventory because the search excludes zero balances; adjustment uses the release quantity.'+vnWarn;
+        var identity=globalIdentity.get(itemKey);
+        if(identity&&identity.names.size===1){
+          result.nsItem=Array.from(identity.names)[0];
+          result.itemNameSource=Array.from(identity.locations).sort().join('; ');
+          result.matchLevel='Name from another location; no source inventory row';
+          result.rootCause='No inventory row for '+line.itemId+' at '+whLoc+'. NetSuite item name matched by exact item code at '+result.itemNameSource+'. Only the name was used; quantities and lots from other locations were excluded. Source inventory is assumed zero because the search excludes zero balances; confirm source stock before an adjustment.'+vnWarn;
+        }else if(identity&&identity.names.size>1){
+          result.itemNameAmbiguous=true;
+          result.matchLevel='Conflicting item names; no source inventory row';
+          result.rootCause='No inventory row for '+line.itemId+' at '+whLoc+'. Other locations contain conflicting NetSuite item names for this exact code; no name was selected. Confirm the item mapping before exporting an adjustment.'+vnWarn;
+        }
       } else {
         result.nsItem=itemMatches[0].item||'';
         result.nsDisplayName=itemMatches[0].displayName;
@@ -535,7 +569,7 @@ function reconcile(transactions,nsRows,qtyField){
             var lotBal=lotBalance.get(lotKey)||0;
             if(lotBal>=line.qty){
               result.exception='OK';
-              result.rootCause='Lot '+line.lot+': running balance ('+fq(lotBal)+') >= 945 shipped ('+fq(line.qty)+')';
+              result.rootCause='Lot '+line.lot+': running balance ('+fq(lotBal)+') >= Shipment qty ('+fq(line.qty)+')';
             } else {
               result.exception='QTY_INSUFFICIENT';
               result.shortfall=line.qty-lotBal;
@@ -545,7 +579,7 @@ function reconcile(transactions,nsRows,qtyField){
           }
         }
         if(!lotMatched){
-          if(line.lot&&itemMatches.some(function(r){return r.inventoryNum;})){
+          if(line.lot){
             result.matchLevel='Item (lot not found)';
             result.exception='LOT_NOT_FOUND';
             var lotAvail=new Map();
@@ -560,7 +594,7 @@ function reconcile(transactions,nsRows,qtyField){
             var itemBal=itemBalance.get(itemKey)||0;
             if(itemBal>=line.qty){
               result.exception='OK';
-              result.rootCause='Item-level (no lot): running balance ('+fq(itemBal)+') >= 945 shipped ('+fq(line.qty)+')';
+              result.rootCause='Item-level (no lot): running balance ('+fq(itemBal)+') >= Shipment qty ('+fq(line.qty)+')';
             } else {
               result.exception='QTY_INSUFFICIENT';
               result.shortfall=line.qty-itemBal;
@@ -570,6 +604,7 @@ function reconcile(transactions,nsRows,qtyField){
           }
         }
       }
+      if(line.fulfillmentNote)result.rootCause=line.fulfillmentNote+' '+result.rootCause;
       results.push(result);
     }
   }
@@ -579,11 +614,13 @@ function processMatch(){}// legacy stub
 function fq(n){if(n===null||n===undefined)return'--';return Number.isInteger(n)?n.toString():n.toFixed(2).replace(/\.00$/,'');}
 
 function runReconciliation(){
+  allRows=[];document.getElementById('summary').className='summary';document.getElementById('gfsErrors').innerHTML='';
   document.getElementById('errorBanner').className='error-banner';
   if(!raw945||!rawNS){showError('Please upload both files before running.');return;}
   var transactions,nsRows;
   try{
-    if(raw945.isZip){
+    if(document.getElementById('mode').value==='gfs'){transactions=parseGFS(raw945.content);}
+    else if(raw945.isZip){
       transactions=[];
       for(var zi=0;zi<raw945.zipContents.length;zi++){
         var zc=raw945.zipContents[zi].trim();
@@ -614,7 +651,7 @@ function runReconciliation(){
 function showError(msg){var el=document.getElementById('errorBanner');el.textContent=msg;el.className='error-banner visible';}
 
 function renderSummary(rows){
-  var ok=rows.filter(function(r){return r.exception==='OK';}).length;
+  var ok=rows.filter(function(r){return r.exception==='OK'||r.exception==='ALREADY_FULFILLED';}).length;
   var nf=rows.filter(function(r){return r.exception==='SKU_NOT_FOUND';}).length;
   var lnf=rows.filter(function(r){return r.exception==='LOT_NOT_FOUND';}).length;
   var q=rows.filter(function(r){return r.exception==='QTY_INSUFFICIENT';}).length;
@@ -623,16 +660,18 @@ function renderSummary(rows){
   document.getElementById('cNotFound').textContent=nf;
   document.getElementById('cLotNotFound').textContent=lnf;
   document.getElementById('cQty').textContent=q;
+  document.getElementById('cFulfillmentReview').textContent=rows.filter(function(r){return r.exception==='FULFILLMENT_REVIEW';}).length;
 }
 function renderTable(rows,filter){
   var tbody=document.getElementById('resultsBody');
   var filtered;
   if(filter==='all')filtered=rows;
-  else if(filter==='exceptions')filtered=rows.filter(function(r){return r.exception!=='OK';});
+  else if(filter==='exceptions')filtered=rows.filter(function(r){return r.exception!=='OK'&&r.exception!=='ALREADY_FULFILLED';});
+  else if(filter==='OK')filtered=rows.filter(function(r){return r.exception==='OK'||r.exception==='ALREADY_FULFILLED';});
   else filtered=rows.filter(function(r){return r.exception===filter;});
   if(filtered.length===0){tbody.innerHTML='<tr><td colspan="15" class="empty-state"><div class="icon">&#x2713;</div>No rows match this filter</td></tr>';return;}
   tbody.innerHTML=filtered.map(function(r){
-    var badge=r.exception==='OK'?'<span class="badge badge-ok">&#x2713; OK</span>':r.exception==='SKU_NOT_FOUND'?'<span class="badge badge-notfound">SKU NOT FOUND</span>':r.exception==='LOT_NOT_FOUND'?'<span class="badge badge-notfound">LOT NOT FOUND</span>':'<span class="badge badge-qty">&#x26A0; LOW QTY</span>';
+    var badge=r.exception==='ALREADY_FULFILLED'?'<span class="badge badge-ok">Already shipped on TO</span>':r.exception==='FULFILLMENT_REVIEW'?'<span class="badge badge-qty">Fulfillment review</span>':r.exception==='OK'?'<span class="badge badge-ok">&#x2713; OK</span>':r.exception==='SKU_NOT_FOUND'?'<span class="badge badge-notfound">SKU MISSING FROM EXPORT</span>':r.exception==='LOT_NOT_FOUND'?'<span class="badge badge-notfound">LOT NOT FOUND</span>':'<span class="badge badge-qty">&#x26A0; LOW QTY</span>';
     var sf=r.shortfall!==null?'<span class="shortfall">'+fq(r.shortfall)+'</span>':'--';
     return '<tr><td class="mono">'+(esc(r.groupRef)||'--')+'</td><td class="mono">'+esc(r.poNumber)+'</td><td class="mono">'+(esc(r.locationCode)||'--')+'</td><td class="mono">'+esc(r.item945)+'</td><td class="mono">'+(esc(r.lot945)||'--')+'</td><td>'+fq(r.qty945)+'</td><td class="mono">'+(esc(r.nsItem)||'--')+'</td><td>'+esc(r.nsDisplayName)+'</td><td class="mono">'+(esc(r.nsLot)||'--')+'</td><td>'+(r.nsAvailable!==null?fq(r.nsAvailable):'--')+'</td><td>'+(esc(r.nsLocation)||'--')+'</td><td>'+esc(r.matchLevel||'--')+'</td><td>'+sf+'</td><td>'+badge+'</td><td style="max-width:220px;color:var(--text-light)">'+esc(r.rootCause)+'</td></tr>';
   }).join('');
@@ -658,7 +697,7 @@ function filterByItem(item){
     var tbody=document.getElementById('resultsBody');
     if(filtered.length===0){tbody.innerHTML='<tr><td colspan="15" class="empty-state"><div class="icon">&#x2713;</div>No rows match this filter</td></tr>';return;}
     tbody.innerHTML=filtered.map(function(r){
-      var badge=r.exception==='OK'?'<span class="badge badge-ok">&#x2713; OK</span>':r.exception==='SKU_NOT_FOUND'?'<span class="badge badge-notfound">SKU NOT FOUND</span>':r.exception==='LOT_NOT_FOUND'?'<span class="badge badge-notfound">LOT NOT FOUND</span>':'<span class="badge badge-qty">&#x26A0; LOW QTY</span>';
+      var badge=r.exception==='ALREADY_FULFILLED'?'<span class="badge badge-ok">Already shipped on TO</span>':r.exception==='FULFILLMENT_REVIEW'?'<span class="badge badge-qty">Fulfillment review</span>':r.exception==='OK'?'<span class="badge badge-ok">&#x2713; OK</span>':r.exception==='SKU_NOT_FOUND'?'<span class="badge badge-notfound">SKU MISSING FROM EXPORT</span>':r.exception==='LOT_NOT_FOUND'?'<span class="badge badge-notfound">LOT NOT FOUND</span>':'<span class="badge badge-qty">&#x26A0; LOW QTY</span>';
       var sf=r.shortfall!==null?'<span class="shortfall">'+fq(r.shortfall)+'</span>':'--';
       return '<tr><td class="mono">'+(esc(r.groupRef)||'--')+'</td><td class="mono">'+esc(r.poNumber)+'</td><td class="mono">'+(esc(r.locationCode)||'--')+'</td><td class="mono">'+esc(r.item945)+'</td><td class="mono">'+(esc(r.lot945)||'--')+'</td><td>'+fq(r.qty945)+'</td><td class="mono">'+(esc(r.nsItem)||'--')+'</td><td>'+esc(r.nsDisplayName)+'</td><td class="mono">'+(esc(r.nsLot)||'--')+'</td><td>'+(r.nsAvailable!==null?fq(r.nsAvailable):'--')+'</td><td>'+(esc(r.nsLocation)||'--')+'</td><td>'+esc(r.matchLevel||'--')+'</td><td>'+sf+'</td><td>'+badge+'</td><td style="max-width:220px;color:var(--text-light)">'+esc(r.rootCause)+'</td></tr>';
     }).join('');
@@ -667,7 +706,7 @@ function filterByItem(item){
 }
 
 function renderShortfallSummary(rows){
-  var exceptions=rows.filter(function(r){return r.exception==='QTY_INSUFFICIENT'||r.exception==='LOT_NOT_FOUND';});
+  var exceptions=rows.filter(function(r){return r.exception==='QTY_INSUFFICIENT'||r.exception==='LOT_NOT_FOUND'||r.exception==='SKU_NOT_FOUND';});
   var panel=document.getElementById('shortfallSummary');
   if(exceptions.length===0){panel.style.display='none';return;}
   var map=new Map();
@@ -684,7 +723,7 @@ function renderShortfallSummary(rows){
   map.forEach(function(v){
     var typeBadge=v.type==='QTY_INSUFFICIENT'
       ?'<span class="badge badge-qty">&#x26A0; Qty Short</span>'
-      :'<span class="badge badge-notfound">&#x2717; Lot Missing</span>';
+      :'<span class="badge badge-notfound">&#x2717; '+(v.type==='SKU_NOT_FOUND'?'SKU Missing':'Lot Missing')+'</span>';
     var sfCell=v.type==='QTY_INSUFFICIENT'
       ?'<span class="shortfall">'+fq(v.totalShortfall)+'</span>'
       :'<span class="shortfall">'+fq(v.totalQty945)+'</span>';
@@ -702,8 +741,12 @@ function renderShortfallSummary(rows){
 }
 
 function exportAdjustmentCSV(){
-  var adjRows=allRows.filter(function(r){return r.exception==='QTY_INSUFFICIENT'||r.exception==='LOT_NOT_FOUND';});
+ // Fulfillment review rows stay in the detail table and are excluded by adjRows below.
+ if(document.getElementById('mode').value==='gfs'&&gfsUnknownUnits.size){showError('Confirm adjustment units for these SKUs before exporting: '+Array.from(gfsUnknownUnits).join(', '));return;}
+ if(allRows.some(function(r){return r.itemNameAmbiguous;})){showError('Resolve conflicting NetSuite item names before exporting an adjustment. See the affected rows in Reconciliation Detail.');return;}
+  var adjRows=allRows.filter(function(r){return r.exception==='QTY_INSUFFICIENT'||r.exception==='LOT_NOT_FOUND'||r.exception==='SKU_NOT_FOUND';});
   if(!adjRows.length)return;
+  document.getElementById('errorBanner').className='error-banner';
   var today=new Date();
   var mm=today.getMonth()+1;
   var dd=today.getDate();
@@ -711,7 +754,7 @@ function exportAdjustmentCSV(){
   var dateStr=mm+'/'+dd+'/'+yyyy;
   var hh=String(today.getHours()).padStart(2,'0');
   var min=String(today.getMinutes()).padStart(2,'0');
-  var extId='945ADJ-'+yyyy+String(mm).padStart(2,'0')+String(dd).padStart(2,'0')+'-'+hh+min;
+  var extId=(document.getElementById('mode').value==='gfs'?'GFSADJ-':'945ADJ-')+yyyy+String(mm).padStart(2,'0')+String(dd).padStart(2,'0')+'-'+hh+min;
   var headers=[
     'account',
     'External ID',
@@ -751,7 +794,7 @@ function exportAdjustmentCSV(){
       r.lot945||'',
       adjQty,
       r.lot945||'',
-      'EDI 945 adjustments',
+      (document.getElementById('mode').value==='gfs'?'GFS adjustments':'EDI 945 adjustments'),
       '150 - Warehouse',
       'Cycle Count'
     ].map(function(v){return'"'+String(v!=null?v:'').replace(/"/g,'""')+'"';}).join(',');
@@ -764,13 +807,271 @@ function exportAdjustmentCSV(){
 
 function exportCSV(){
   if(!allRows.length)return;
-  var headers=['Group Reference ID','Order #','945 Location','Item (945)','Lot (945)','Qty (945)','NS Item','NS Display Name','NS Lot','NS Available','NS On Hand','NS Location','Match Level','Shortfall','Exception','Root Cause'];
-  var rows=allRows.map(function(r){return[r.groupRef||'',r.poNumber,r.locationCode||'',r.item945,r.lot945,r.qty945,r.nsItem||'',r.nsDisplayName,r.nsLot||'',r.nsAvailable!=null?r.nsAvailable:'',r.nsOnHand!=null?r.nsOnHand:'',r.nsLocation,r.matchLevel||'',r.shortfall!=null?r.shortfall:'',r.exception,r.rootCause].map(function(v){return'"'+String(v!=null?v:'').replace(/"/g,'""')+'"';}).join(',');});
+  var headers=['Group Reference ID','Order #','945 Location','Item (945)','Lot (945)','Qty to check','Original release quantity','NS Item','NS Display Name','NS Lot','NS Available','NS On Hand','NS Location','Match Level','Shortfall','Exception','Root Cause'];
+  var rows=allRows.map(function(r){return[r.groupRef||'',r.poNumber,r.locationCode||'',r.item945,r.lot945,r.qty945,r.originalReleaseQty,r.nsItem||'',r.nsDisplayName,r.nsLot||'',r.nsAvailable!=null?r.nsAvailable:'',r.nsOnHand!=null?r.nsOnHand:'',r.nsLocation,r.matchLevel||'',r.shortfall!=null?r.shortfall:'',r.exception,r.rootCause].map(function(v){return'"'+String(v!=null?v:'').replace(/"/g,'""')+'"';}).join(',');});
   var csv=[headers.join(',')].concat(rows).join('\r\n');
   var blob=new Blob([csv],{type:'text/csv'});
   var url=URL.createObjectURL(blob);
   var a=document.createElement('a');a.href=url;a.download='945_reconciliation_'+new Date().toISOString().slice(0,10)+'.csv';a.click();URL.revokeObjectURL(url);
 }
+
+function parseCSV(text){
+ var rows=[],row=[],cell='',quoted=false;
+ text=text.replace(/^\uFEFF/,'');
+ for(var i=0;i<text.length;i++){
+  var c=text[i];
+  if(c==='"'){if(quoted&&text[i+1]==='"'){cell+='"';i++;}else quoted=!quoted;}
+  else if(c===','&&!quoted){row.push(cell);cell='';}
+  else if((c==='\n'||c==='\r')&&!quoted){if(c==='\r'&&text[i+1]==='\n')i++;row.push(cell);if(row.some(function(v){return v.trim();}))rows.push(row);row=[];cell='';}
+  else cell+=c;
+ }
+ if(quoted)throw new Error('Unclosed CSV quote');
+ row.push(cell);if(row.some(function(v){return v.trim();}))rows.push(row);
+ return rows;
+}
+function changeMode(){
+ raw945=null;allRows=[];document.getElementById('file945').value='';
+ document.getElementById('summary').className='summary';document.getElementById('gfsErrors').innerHTML='';
+ var g=document.getElementById('mode').value==='gfs';
+ document.getElementById('gfsHelp').style.display=g?'block':'none';
+ document.getElementById('commitmentReview').innerHTML=''; latestCommitmentReview=null;
+ document.querySelector('#card945 .upload-title').textContent=g?'GFS Error CSV':'945 File';
+ document.querySelector('#card945 .upload-sub').textContent=g?'New GFS search CSV with Item Code, SO/TO quantities and Import Data for Retry (older exports also supported)':'X12, Orderful JSON, or ZIP of JSON files';
+ document.getElementById('file945').accept=g?'.csv':'.edi,.txt,.x12,.json,.zip';
+ setStatus('status945','card945','No file loaded',false);
+}
+
+function gfsQuantityWarnings(message, rawError){
+ var text=String(message||'')+'\n'+String(rawError||'');
+ var amounts=[],lineNumbers=[],match;
+ var qtyPattern=/total\s+inventory\s+detail\s+quantity\s+must\s+be\s+(-?\d+(?:\.\d+)?)/gi;
+ var linePattern=/configure\s+the\s+inventory\s+detail\s+in\s+line\s+(\d+)/gi;
+ while((match=qtyPattern.exec(text)))if(!amounts.includes(match[1]))amounts.push(match[1]);
+ while((match=linePattern.exec(text)))if(!lineNumbers.includes(match[1]))lineNumbers.push(match[1]);
+ var missing=/enter\s+values?\s*(?:\(s\))?\s*for\s*:\s*Quantity/i.test(text);
+ return {amounts:amounts,lineNumbers:lineNumbers,missing:missing,flagged:!!(amounts.length||lineNumbers.length||missing)};
+}
+function renderGFSQuantityWarning(message,rawError){
+ var warning=gfsQuantityWarnings(message,rawError);
+ if(!warning.flagged)return '';
+ var html='<div style="padding:12px;margin:8px 0;background:var(--yellow-light);border:1px solid #e5c767;border-radius:6px"><b>Fulfillment quantity review — possible mismatch</b>';
+ if(warning.amounts.length)html+='<p>NetSuite reported required inventory-detail quantity: <b>'+esc(warning.amounts.join(', '))+'</b>. This is not a confirmed TO ordered quantity; units must be checked on the fulfillment.</p>';
+ if(warning.lineNumbers.length)html+='<p>Reported item-list line(s): <b>'+esc(warning.lineNumbers.join(', '))+'</b>. SKU not identified from this error: these line numbers are not mapped to GFS import rows.</p>';
+ if(warning.missing)html+='<div style="margin:10px 0;padding:12px;border:2px solid #b77900;border-radius:6px"><b>CHECK COMMITMENT / BACKORDER</b><p>The retry may be opening inventory detail while the fulfillment line quantity is zero. GFS can report a shipped quantity even when NetSuite has no stock committed to this order.</p><ol style="margin:8px 0 8px 20px"><li>Check the affected item on the order: Committed, Backordered, and Fulfilled quantities.</li><li>If it is backordered, check stock and commitments at 3304-GFS. After correcting allocation, confirm the intended quantity is committed, then retry.</li><li>If the quantity is committed and the error persists, ask Protelo to check that the script sets the fulfillment line quantity before opening inventory detail.</li></ol><p><b>Before any inventory adjustment:</b> review saved fulfillments. The inventory check excludes quantities covered by order fulfilled/shipped totals. A done:true flag alone does not prove fulfillment. This error alone does not establish a stock shortage.</p></div>';
+ html+='<p>Compare the GFS shipment quantity with the TO quantity remaining after saved fulfillments, then check that fulfillment quantity and lot assignments agree in the correct units. A smaller shipment can be a valid partial shipment.</p><p><b>This warning does not call for an inventory adjustment.</b> Exact TO-versus-GFS comparison requires a TO line export. Inventory OK below does not mean this fulfillment error is resolved.</p></div>';
+ return html;
+}
+
+function buildCommitmentReview(csv) {
+  var rows = parseCSV(csv), headers = (rows.shift() || []).map(function(h) { return h.replace(/^\uFEFF/, '').trim().toLowerCase(); });
+  function index(names) { for (var n of names) { var i = headers.indexOf(n.toLowerCase()); if (i >= 0) return i; } return -1; }
+  var doc = index(['Document Number']), payload = index(['Import Data for Retry', 'Import Data']);
+  if (doc < 0 || payload < 0) throw new Error('Export needs Document Number and Import Data for Retry.');
+  var columns = {};
+  ['Item Code','Item','Item Internal ID','Line Unique Key','TO Item Line ID','Source Location','Transfer Destination','Quantity','Quantity in Transaction Units','Units','TO Quantity Committed','TO Quantity Shipped','SO Quantity Committed','SO Quantity Fulfilled','Transaction Type','Line Closed'].forEach(function(c) { columns[c] = index([c]); });
+  function field(row, c) { return columns[c] < 0 ? '' : String(row[columns[c]] || '').trim(); }
+  function number(value) { if (!String(value).trim()) return null; var n = Number(String(value).replace(/,/g, '')); return Number.isFinite(n) ? n : null; }
+  function transactionType(row, order) { return field(row,'Transaction Type') || (/^SO-/i.test(order) ? 'Sales Order' : 'Transfer Order'); }
+  // Recognize the observed item / outbound / inbound TO triplet. Never sum
+  // quantities or collapse genuine repeated SKU lines on an order.
+  function resolveTransferRows(matches, order) {
+    if (matches.length !== 3 || !matches.every(function(row) { return transactionType(row,order) === 'Transfer Order'; })) return matches;
+    var primary = matches.filter(function(row) { return !field(row,'TO Item Line ID') && number(field(row,'TO Quantity Shipped')) !== null; });
+    if (primary.length !== 1) return matches;
+    var item = primary[0], companions = matches.filter(function(row) { return row !== item; });
+    var base = number(field(item,'Quantity')), txn = number(field(item,'Quantity in Transaction Units'));
+    var source = field(item,'Source Location'), reference = field(companions[0],'TO Item Line ID');
+    if (!(base < 0 && txn < 0) || !source || !reference || !field(item,'Line Unique Key')) return matches;
+    var identity = ['Item Internal ID','Units','Transfer Destination','Line Closed'];
+    if (!companions.every(function(row) {
+      return field(row,'TO Item Line ID') === reference && field(row,'Line Unique Key') &&
+        !field(row,'TO Quantity Shipped') && !field(row,'TO Quantity Committed') &&
+        identity.every(function(c) { return field(row,c) === field(item,c); });
+    })) return matches;
+    var outbound = companions.filter(function(row) {
+      return field(row,'Source Location') === source && number(field(row,'Quantity')) === base && number(field(row,'Quantity in Transaction Units')) === txn;
+    });
+    var inbound = companions.filter(function(row) {
+      return field(row,'Source Location') && field(row,'Source Location') !== source && number(field(row,'Quantity')) === -base && number(field(row,'Quantity in Transaction Units')) === -txn;
+    });
+    return outbound.length === 1 && inbound.length === 1 ? primary : matches;
+  }
+  var groups = new Map();
+  rows.forEach(function(row) {
+    var order = String(row[doc] || '').trim(); if (!order) throw new Error('Export contains a blank document number.');
+    var data; try { data = JSON.parse(row[payload]); } catch(e) { throw new Error(order + ': invalid retry JSON.'); }
+    if (!Array.isArray(data) || !data.length) throw new Error(order + ': retry data must contain shipment lines.');
+    var signature = JSON.stringify(data), group = groups.get(order);
+    if (!group) { group = {order:order, data:data, signature:signature, rows:[], keys:new Map()}; groups.set(order, group); }
+    if (group.signature !== signature) throw new Error(order + ': conflicting retry data between exported lines.');
+    var key = field(row, 'Line Unique Key');
+    if (key && group.keys.has(key)) {
+      if (JSON.stringify(group.keys.get(key)) !== JSON.stringify(row)) throw new Error(order + ': conflicting values for line ' + key);
+      return;
+    }
+    if (key) group.keys.set(key, row);
+    group.rows.push(row);
+  });
+  var records = [], transactions = [], skipped = 0, extraTORows = 0;
+  groups.forEach(function(group) {
+    var items = new Map(), lines = [];
+    group.data.forEach(function(d) {
+      var sku = String(d.Item || '').trim(), qty = number(d.Qty);
+      if (d.Client_PO_Number && String(d.Client_PO_Number).trim() !== group.order) throw new Error(group.order + ': release order does not match.');
+      if (qty === null || qty < 0) throw new Error(group.order + ': invalid release quantity for ' + sku);
+      if (!qty) { skipped++; return; }
+      if (!sku || !d.Lot_Number) throw new Error(group.order + ': missing SKU or lot.');
+      var unit = String(d.UOM || '').trim().toUpperCase();
+      var item = items.get(sku);
+      if (!item) { item = {sku:sku, name:String(d.Item_Description || ''), qty:0, unit:unit, mixed:false, lots:[]}; items.set(sku,item); }
+      if (item.unit !== unit) item.mixed = true;
+      item.qty += qty; if (!item.lots.includes(String(d.Lot_Number))) item.lots.push(String(d.Lot_Number));
+      // Preserve the existing inventory reconciliation's unit conventions.
+      var prefix = sku.charAt(0).toUpperCase();
+      if (!['8','6','G','1','F','4'].includes(prefix)) gfsUnknownUnits.add(sku);
+      lines.push({itemId:sku,lot:String(d.Lot_Number),qty:qty,uom:['8','6','G'].includes(prefix)?'8CS':'EA'});
+    });
+    transactions.push({poNumber:group.order,senderID:'GFS',locationCode:'3304-GFS',groupRef:'GFS',lines:lines});
+    items.forEach(function(item) {
+      var matches = group.rows.filter(function(row) { return field(row,'Item Code') === item.sku; });
+      var originalMatches = matches.length;
+      matches = resolveTransferRows(matches,group.order);
+      extraTORows += originalMatches - matches.length;
+      var r = {order:group.order,sku:item.sku,name:item.name,release:item.qty,ordered:null,quantityMismatch:false,quantityDifference:null,extraTORows:originalMatches-matches.length,unit:item.unit,lots:item.lots,shipped:null,committed:null,remaining:null,shortage:null,status:'Review required',reason:'',flagged:true};
+      if (!matches.length) r.reason = 'No matching order item code in the export. Use the line-detail search.';
+      else if (matches.length !== 1) r.reason = 'Multiple order lines match this SKU. Review line allocation before comparing quantities.';
+      else {
+        var row = matches[0], type = transactionType(row,group.order);
+        var salesOrder = type === 'Sales Order', orderLabel = salesOrder ? 'SO' : 'TO';
+        r.orderType = type;
+        var base = number(field(row,'Quantity')), txn = number(field(row,'Quantity in Transaction Units'));
+        var units = field(row,'Units').toUpperCase(), pack = base !== null && txn ? Math.abs(base / txn) : null;
+        var factor = null;
+        if (['EA','EACH'].includes(item.unit)) factor = 1;
+        else if (['TUB','TUBS'].includes(item.unit) && ['EACH','EA'].includes(units)) factor = 1;
+        else if (['CS','CASE','CASES'].includes(item.unit) && /^[F4]/i.test(item.sku) && ['EACH','EA'].includes(units) && pack === 1) {
+          factor = 1; r.unit = 'EA'; r.releaseUnit = item.unit;
+          r.conversionNote = 'GFS '+item.unit+' mapped 1:1 to EA for cakes / single serves.';
+        }
+        else if (['CS','CASE','CASES'].includes(item.unit) && /^(\d+(?:\.\d+)?(?:CS|BKT)|CS|CASE|CASES)$/.test(units) && pack > 0) factor = pack;
+        var shipped = number(field(row,salesOrder ? 'SO Quantity Fulfilled' : 'TO Quantity Shipped'));
+        var committed = number(field(row,salesOrder ? 'SO Quantity Committed' : 'TO Quantity Committed'));
+        if ((salesOrder || type === 'Transfer Order') && !item.mixed && factor !== null && base !== null) {
+          r.ordered = Math.abs(base) / factor;
+          r.quantityDifference = item.qty - r.ordered;
+          r.quantityMismatch = Math.abs(r.quantityDifference) > 1e-8;
+        }
+        if (type !== 'Transfer Order' && !salesOrder) r.reason = 'Unsupported transaction type: ' + type + '.';
+        else if (item.mixed || factor === null) r.reason = 'Cannot confirm release-to-order units. Check the units before comparing.';
+        else if (shipped === null || shipped < 0 || (committed !== null && committed < 0)) r.reason = 'Missing or invalid ' + orderLabel + ' fulfilled/shipped or committed quantity.';
+        else {
+          r.shipped = shipped / factor; r.committed = committed === null ? null : committed / factor;
+          r.remaining = Math.max(0, item.qty - r.shipped);
+          if (r.remaining < 1e-8) { r.remaining = 0; r.status = salesOrder ? 'Covered by SO fulfilled' : 'Covered by TO shipped'; r.flagged = false; r.reason = orderLabel + ' ' + (salesOrder ? 'fulfilled' : 'shipped') + ' quantity covers this release quantity. Confirm it belongs to this release.'; }
+          else if (field(row,'Line Closed').toLowerCase() === 'yes') { r.status = orderLabel + ' line closed'; r.reason = 'GFS has remaining release quantity against a closed ' + orderLabel + ' line.'; }
+          else if (committed === null) { r.status = 'No commitment shown'; r.reason = 'Commitment is blank in the search. Check the committed quantity on the ' + orderLabel + ' before retrying.'; }
+          else if (r.committed < r.remaining - 1e-8) { r.shortage = r.remaining - r.committed; r.status = r.committed === 0 ? 'Not committed' : 'Partially committed'; r.reason = 'Review inventory and allocation at the ' + orderLabel + ' source, then confirm commitment before retrying.'; }
+          else { r.status = 'Commitment covers remaining'; r.flagged = false; r.reason = 'Exported commitment covers the calculated remaining release quantity.'; }
+        }
+      }
+      if (r.quantityMismatch) {
+        var mismatch = 'Order quantity is ' + fq(r.ordered) + ' ' + r.unit + '; GFS release is ' + fq(r.release) + ' ' + r.unit + ' (' + fq(Math.abs(r.quantityDifference)) + ' ' + (r.quantityDifference < 0 ? 'fewer' : 'more') + '). ';
+        r.status = 'Order / release quantity mismatch'; r.flagged = true;
+        r.reason = mismatch + 'Partial releases can be valid. Confirm the intended fulfillment quantity and lot-detail total match this release before retrying. ' + r.reason;
+      }
+      records.push(r);
+    });
+  });
+  return {records:records, transactions:transactions, groups:groups, skipped:skipped, extraTORows:extraTORows};
+}
+
+var latestCommitmentReview = null;
+function renderCommitmentReview(review, issuesOnly) {
+  var flagged = review.records.filter(function(r) { return r.flagged; }).length;
+  var html = '<section style="padding:16px;margin:16px 0;background:white;border:2px solid var(--brown);border-radius:8px"><h2>GFS release / order commitment review</h2>';
+  html += '<p style="margin:10px 0">' + review.groups.size + ' orders · ' + review.records.length + ' release items · <b>' + flagged + ' items to review</b></p>';
+  if (review.extraTORows) html += '<p>' + review.extraTORows + ' additional TO shipping/receiving rows excluded from quantity comparisons. Distinct order item lines remain separate.</p>';
+  html += '<p>Quantities use the comparison unit shown. Any GFS unit mapping is noted below its release quantity. Remaining = GFS release minus SO fulfilled or TO shipped. Order totals are cumulative: confirm saved fulfillments belong to this release. Retry done flags are not proof of a saved fulfillment. Blank commitment stays unknown.</p>';
+  html += '<p style="padding:12px;background:#e8f4f1;border-left:4px solid #286454"><b>Use the highlighted GFS release quantity.</b> Confirm enough inventory is committed for the remaining release, then set the fulfillment quantity and inventory-detail lot total to that remaining quantity.</p>';
+  html += '<label style="display:block;margin:12px 0"><input type="checkbox" onchange="renderCommitmentReview(latestCommitmentReview,this.checked)" ' + (issuesOnly?'checked':'') + '> Show only items needing review</label>';
+  html += '<div style="overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr>' + ['Order','Item code / description','Order quantity','GFS actually released','Order fulfilled / shipped','Remaining','Order committed','Shortage','Status / next step'].map(function(h,i){return '<th style="padding:8px;text-align:left;border-bottom:2px solid #ddd;'+(i===3?'background:#d9eee7;color:#174f40;min-width:125px;':'')+'">'+h+'</th>';}).join('') + '</tr></thead><tbody>';
+  review.records.filter(function(r){return !issuesOnly || r.flagged;}).sort(function(a,b){
+    return a.sku.localeCompare(b.sku,undefined,{numeric:true,sensitivity:'base'}) || a.order.localeCompare(b.order,undefined,{numeric:true,sensitivity:'base'});
+  }).forEach(function(r) {
+    function q(v) { return v === null ? 'Unknown' : fq(v) + ' ' + esc(r.unit); }
+    var releaseCell='<strong style="font-size:18px;color:#174f40">'+q(r.release)+'</strong>'+(r.conversionNote?'<br><small>GFS: '+fq(r.release)+' '+esc(r.releaseUnit)+'<br>'+esc(r.conversionNote)+'</small>':'');
+    if (r.remaining !== null) releaseCell += '<br><small style="display:block;margin-top:8px">Still to fulfill: <b>'+q(r.remaining)+'</b></small>';
+    var action;
+    if (r.remaining === null) action = 'Confirm the matching order line, quantities and units before setting commitment or retrying.';
+    else if (r.remaining === 0) action = 'No additional fulfillment is indicated by these totals. Confirm the saved fulfillment belongs to this release.';
+    else {
+      if (r.committed === null) action = 'Check commitment on the order and confirm at least <b>'+q(r.remaining)+'</b> is committed for this release. The export does not show the committed quantity. ';
+      else if (r.committed < r.remaining - 1e-8) action = 'Set inventory commitment to cover at least <b>'+q(r.remaining)+'</b> for this release ('+q(r.remaining-r.committed)+' more than currently committed). ';
+      else action = 'The current '+q(r.committed)+' commitment covers this release. ';
+      action += 'Set the <b>fulfillment quantity and inventory-detail lot total to '+q(r.remaining)+'</b> after confirming saved fulfillments for this release.';
+    }
+    var nextStep='<div style="padding:10px;margin-bottom:8px;background:#e8f4f1;border-left:3px solid #286454;min-width:240px"><b>For this release</b><br>'+action+'</div><b>'+esc(r.status)+'</b><br>'+esc(r.reason);
+    var cells = [esc(r.order),esc(r.sku)+'<br>'+esc(r.name)+'<br><small>Lots: '+esc(r.lots.join(', '))+'</small>',q(r.ordered),releaseCell,q(r.shipped),q(r.remaining),q(r.committed),q(r.shortage),nextStep];
+    html += '<tr style="background:'+(r.flagged?'var(--yellow-light)':'white')+'">'+cells.map(function(c,i){return '<td style="padding:8px;border-bottom:1px solid #ddd;vertical-align:top;'+(i===3?'background:#edf7f2;border-left:2px solid #286454;border-right:2px solid #286454;':'')+'">'+c+'</td>';}).join('')+'</tr>';
+  });
+  html += '</tbody></table></div></section>';
+  document.getElementById('commitmentReview').innerHTML = html;
+}
+function reviewGFSCommitments() {
+  document.getElementById('errorBanner').className = 'error-banner';
+  document.getElementById('commitmentReview').innerHTML = '';
+  document.getElementById('gfsErrors').innerHTML = '';
+  if (!raw945) { showError('Upload the GFS error CSV first. Inventory is not required for commitment review.'); return; }
+  try { parseGFS(raw945.content); } catch(e) { latestCommitmentReview = null; showError(e.message); }
+}
+
+var gfsUnknownUnits=new Set();
+function prepareGFSInventoryCheck(review){
+ var byItem=new Map(review.records.map(function(r){return [r.order+'|'+r.sku,r];}));
+ review.transactions.forEach(function(tx){
+  var credit=new Map();
+  tx.lines.forEach(function(line){
+   var r=byItem.get(tx.poNumber+'|'+line.itemId);
+   line.originalReleaseQty=line.qty;line.nsName=r?r.name:'';
+   if(!r||r.remaining===null||(r.quantityMismatch&&r.remaining>0)){
+    line.inventoryCheck='REVIEW';line.fulfillmentNote='Inventory shortage not calculated: '+(r?r.reason:'Order fulfilled/shipped quantity is missing.')+' Confirm saved fulfillments first.';return;
+   }
+   if(r.remaining===0){
+    line.inventoryCheck='FULFILLED';line.fulfillmentNote='Order fulfilled/shipped quantity covers the GFS release for this item. Excluded from current inventory demand and adjustment export. Confirm the saved shipments belong to this release.';return;
+   }
+   if(r.shipped>0&&r.lots.length>1){
+    line.inventoryCheck='REVIEW';line.fulfillmentNote='Order is partially fulfilled/shipped and this release has multiple lots. The search has item-level shipped totals, so remaining quantity cannot be assigned to a lot. Check saved fulfillment lots before any inventory adjustment.';return;
+   }
+   if(!credit.has(line.itemId))credit.set(line.itemId,r.shipped);
+   var used=Math.min(line.qty,credit.get(line.itemId));
+   credit.set(line.itemId,credit.get(line.itemId)-used);
+   line.qty=Math.max(0,line.qty-used);
+   line.inventoryCheck=line.qty===0?'FULFILLED':'PENDING';
+   line.fulfillmentNote='Inventory check uses '+fq(line.qty)+' remaining of '+fq(line.originalReleaseQty)+' release units on this lot; '+fq(used)+' units excluded using order fulfilled/shipped quantity.';
+  });
+ });
+ return review.transactions;
+}
+function parseGFS(content){
+ gfsUnknownUnits=new Set(); latestCommitmentReview=null;
+ document.getElementById('commitmentReview').innerHTML='';
+ var review=buildCommitmentReview(content);
+ latestCommitmentReview=review; renderCommitmentReview(review,true);
+ var html='<h2>NetSuite reported errors</h2>';
+ var header=parseCSV(content)[0].map(function(h){return h.replace(/^\uFEFF/,'').trim().toLowerCase();});
+ review.groups.forEach(function(group){
+  var row=group.rows[0], ei=header.indexOf('error message(s)'), ri=header.indexOf('raw error data');
+  if(ri<0)ri=header.indexOf('raw error(s)');
+  html+='<details style="padding:12px;background:white;border:1px solid #ddd;margin:8px 0"><summary>'+esc(group.order)+' — '+esc(ei>=0?row[ei]:'Import errors')+'</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(ri>=0?row[ri]:'')+'</pre></details>';
+ });
+ if(gfsUnknownUnits.size)html+='<p><b>Adjustment export blocked: confirm units for '+esc(Array.from(gfsUnknownUnits).join(', '))+'</b></p>';
+ document.getElementById('gfsErrors').innerHTML=html+'<p>'+review.skipped+' zero-quantity lines excluded. Inventory reconciliation checks only the remaining unshipped quantity. Fully shipped items do not consume current stock or enter adjustment exports. Partially shipped items with multiple lots require a saved-fulfillment lot check.</p>';
+ return prepareGFSInventoryCheck(review);
+}
+
+changeMode();
 </script>
 </body>
 </html>
+
+
